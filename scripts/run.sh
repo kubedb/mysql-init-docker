@@ -92,6 +92,15 @@ version_ge() {
 # only know `RESET MASTER`, 8.4+ needs `RESET BINARY LOGS AND GTIDS`. Use
 # this everywhere the script wipes binlog / GTID state (first-boot
 # bootstrap, clone prep, etc.).
+# lift_read_only_sql is the read_only half of a temporary fence lift around user and plugin setup.
+# In DC-DR it is empty: only super_read_only is lifted, read_only stays on, so only clients with SUPER
+# could write in that moment (2026-12-01: a returning member was sampled with read_only=0 while it
+# created the dcdr user). CREATE USER, GRANT, INSTALL PLUGIN and CHANGE REPLICATION SOURCE work for root
+# with read_only on.
+lift_read_only_sql() {
+    [[ "${DCDR_ENABLED:-false}" == "true" ]] || echo "SET GLOBAL read_only=OFF;"
+}
+
 reset_binlog_and_gtids_sql() {
     if version_ge 8 4; then
         echo "RESET BINARY LOGS AND GTIDS;"
@@ -412,7 +421,7 @@ function create_replication_user() {
         retry 60 ${mysql} -N -e "
             SET SQL_LOG_BIN=0;
             SET GLOBAL super_read_only=OFF;
-            SET GLOBAL read_only=OFF;
+            $(lift_read_only_sql)
             CREATE USER 'repl'@'%' IDENTIFIED BY '$MYSQL_ROOT_PASSWORD' REQUIRE SSL;
             GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
             GRANT BACKUP_ADMIN ON *.* TO 'repl'@'%';
@@ -430,7 +439,7 @@ function create_replication_user() {
         retry 60 ${mysql} -N -e "
             SET SQL_LOG_BIN=0;
             SET GLOBAL super_read_only=OFF;
-            SET GLOBAL read_only=OFF;
+            $(lift_read_only_sql)
             ${change_src}
             SET GLOBAL read_only=ON;
             SET GLOBAL super_read_only=ON;
@@ -458,7 +467,7 @@ function create_dcdr_user() {
     retry 60 ${mysql} -N -e "
         SET SQL_LOG_BIN=0;
         SET GLOBAL super_read_only=OFF;
-        SET GLOBAL read_only=OFF;
+        $(lift_read_only_sql)
         CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY '${DCDR_PASSWORD}' REQUIRE SSL;
         ALTER USER '${user}'@'%' IDENTIFIED BY '${DCDR_PASSWORD}' REQUIRE SSL;
         GRANT REPLICATION SLAVE ON *.* TO '${user}'@'%';
@@ -483,7 +492,7 @@ function install_group_replication_plugin() {
         # replication plugin will be installed when the member getting bootstrapped or joined into the group first time.
         # that's why assign `joining_for_first_time` variable to 1 for making further reset process.
         joining_for_first_time=1
-        retry 60 ${mysql} -e "SET SQL_LOG_BIN=0; SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF; INSTALL PLUGIN group_replication SONAME 'group_replication.so'; SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON; SET SQL_LOG_BIN=1;"
+        retry 60 ${mysql} -e "SET SQL_LOG_BIN=0; SET GLOBAL super_read_only=OFF; $(lift_read_only_sql) INSTALL PLUGIN group_replication SONAME 'group_replication.so'; SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON; SET SQL_LOG_BIN=1;"
         log "INFO" "Group replication plugin successfully installed"
     else
         log "INFO" "Already group replication plugin is installed"
@@ -499,7 +508,7 @@ function install_clone_plugin() {
     out=$(${mysql} -N -e 'SHOW PLUGINS;' | grep clone)
     if [[ -z "$out" ]]; then
         log "INFO" "Clone plugin is not installed. Installing the plugin..."
-        retry 60 ${mysql} -e "SET SQL_LOG_BIN=0; SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF; INSTALL PLUGIN clone SONAME 'mysql_clone.so'; SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON; SET SQL_LOG_BIN=1;"
+        retry 60 ${mysql} -e "SET SQL_LOG_BIN=0; SET GLOBAL super_read_only=OFF; $(lift_read_only_sql) INSTALL PLUGIN clone SONAME 'mysql_clone.so'; SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON; SET SQL_LOG_BIN=1;"
         log "INFO" "Clone plugin successfully installed"
     else
         log "INFO" "Already clone plugin is installed"
