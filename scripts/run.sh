@@ -678,11 +678,23 @@ function bootstrap_cluster() {
     #   ref:  https://dev.mysql.com/doc/refman/8.0/en/group-replication-bootstrap.html
     local mysql="$mysql_header --host=$localhost"
     log "INFO" "bootstrapping cluster with host $report_host..."
-    # Temporarily disable read-only for bootstrap operations.
-    # GR will manage read-only after START GROUP_REPLICATION.
-    retry 60 ${mysql} -N -e "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;"
-    if [[ "$joining_for_first_time" == "1" ]]; then
-        retry 60 ${mysql} -N -e "$(reset_binlog_and_gtids_sql)"
+    if [[ "${DCDR_ENABLED:-false}" == "true" ]]; then
+        # DC-DR: never writable outside a group. Lifting the fence for the whole bootstrap left the
+        # member writable for seconds before START GROUP_REPLICATION (2026-11-30: a returning DC's
+        # member sampled with super_read_only=0 while another DC held the Lease). Only super_read_only
+        # is lifted, and only in the one session of the statement that needs it; read_only stays on,
+        # and the coordinator opens the data center (read_only=OFF) when it may.
+        if [[ "$joining_for_first_time" == "1" ]]; then
+            retry 60 ${mysql} -N -e "SET GLOBAL super_read_only=OFF; $(reset_binlog_and_gtids_sql) SET GLOBAL super_read_only=ON;"
+            restore_dcdr_fence
+        fi
+    else
+        # Temporarily disable read-only for bootstrap operations.
+        # GR will manage read-only after START GROUP_REPLICATION.
+        retry 60 ${mysql} -N -e "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;"
+        if [[ "$joining_for_first_time" == "1" ]]; then
+            retry 60 ${mysql} -N -e "$(reset_binlog_and_gtids_sql)"
+        fi
     fi
     keep_bootstrap_fenced
     retry 60 ${mysql} -N -e "SET GLOBAL group_replication_bootstrap_group=ON;"
@@ -699,8 +711,17 @@ function bootstrap_cluster() {
 function keep_bootstrap_fenced() {
     [[ "${DCDR_ENABLED:-false}" == "true" ]] || return 0
     version_ge 8 1 || { [[ "$MYSQL_MAJOR" -eq 8 && "$MYSQL_MINOR" -eq 0 && "${MYSQL_PATCH%%[!0-9]*}" -ge 26 ]]; } || return 0
-    ${mysql_header} --host=$localhost -N -e "SELECT group_replication_disable_member_action('mysql_disable_super_read_only_if_primary', 'AFTER_PRIMARY_ELECTION');" >/dev/null ||
+    # disabling the action needs super_read_only=OFF: lift it for this one session only
+    ${mysql_header} --host=$localhost -N -e "SET GLOBAL super_read_only=OFF; SELECT group_replication_disable_member_action('mysql_disable_super_read_only_if_primary', 'AFTER_PRIMARY_ELECTION'); SET GLOBAL super_read_only=ON;" >/dev/null ||
         log "WARNING" "could not disable lifting super_read_only on primary election before the bootstrap"
+    restore_dcdr_fence
+}
+
+# restore_dcdr_fence puts super_read_only back after a one-session lift whose statement failed (the
+# client stops at the first error, before the trailing SET GLOBAL super_read_only=ON).
+function restore_dcdr_fence() {
+    [[ "${DCDR_ENABLED:-false}" == "true" ]] || return 0
+    retry 60 ${mysql_header} --host=$localhost -N -e "SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON;"
 }
 
 function join_into_cluster() {
@@ -710,7 +731,12 @@ function join_into_cluster() {
 
     # Temporarily disable read-only for join operations.
     # GR will manage read-only after START GROUP_REPLICATION.
-    retry 60 ${mysql} -N -e "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;"
+    # DC-DR: a member rejoining with its data needs no write before START GROUP_REPLICATION, so it stays
+    # fenced (lifting the fence left a returning data center's member writable outside its group). A
+    # first-time member is empty and needs it for the reset and the clone, which replaces its data.
+    if [[ "${DCDR_ENABLED:-false}" != "true" || "$joining_for_first_time" == "1" ]]; then
+        retry 60 ${mysql} -N -e "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;"
+    fi
 
     # for 1st time joining, there need to run `RESET MASTER` to set the binlog and gtid's initial position.
     # then run clone process to copy data directly from valid donor. That's why pod will be restart for 1st time joining into the group replication.
