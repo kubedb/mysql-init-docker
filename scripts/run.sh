@@ -87,11 +87,12 @@ version_ge() {
     return 1
 }
 
-# reset_binlog_and_gtids_sql echoes the version-correct SQL to clear the
-# binary log and reset gtid_executed. Syntax changed in 8.4: older servers
-# only know `RESET MASTER`, 8.4+ needs `RESET BINARY LOGS AND GTIDS`. Use
-# this everywhere the script wipes binlog / GTID state (first-boot
-# bootstrap, clone prep, etc.).
+# dcdr_enabled is true only in a DC-DR (cross data center) setup. Every DC-DR behaviour of this script is
+# gated on it, so a cluster without DC-DR runs exactly as before.
+dcdr_enabled() {
+    [[ "${DCDR_ENABLED:-false}" == "true" ]]
+}
+
 # lift_read_only_sql is the read_only half of a temporary fence lift around user and plugin setup.
 # In DC-DR it is empty: only super_read_only is lifted, read_only stays on, so only clients with SUPER
 # could write in that moment (2026-12-01: a returning member was sampled with read_only=0 while it
@@ -101,6 +102,11 @@ lift_read_only_sql() {
     [[ "${DCDR_ENABLED:-false}" == "true" ]] || echo "SET GLOBAL read_only=OFF;"
 }
 
+# reset_binlog_and_gtids_sql echoes the version-correct SQL to clear the
+# binary log and reset gtid_executed. Syntax changed in 8.4: older servers
+# only know `RESET MASTER`, 8.4+ needs `RESET BINARY LOGS AND GTIDS`. Use
+# this everywhere the script wipes binlog / GTID state (first-boot
+# bootstrap, clone prep, etc.).
 reset_binlog_and_gtids_sql() {
     if version_ge 8 4; then
         echo "RESET BINARY LOGS AND GTIDS;"
@@ -339,7 +345,7 @@ function wait_for_mysqld_running() {
 
     while true; do
         if ! kill -0 "$pid" 2>/dev/null; then
-            if datadir_corrupt; then
+            if dcdr_enabled && datadir_corrupt; then
                 corrupt_starts=$((corrupt_starts + 1))
                 log "ERROR" "mysqld failed to start: InnoDB data in /var/lib/mysql is corrupt ($corrupt_starts/$corrupt_starts_before_wipe)"
                 if (( corrupt_starts >= corrupt_starts_before_wipe )) && wipe_corrupt_datadir; then
@@ -655,6 +661,10 @@ function set_valid_donors() {
 function start_group_replication() {
     local mysql="$mysql_header --host=$localhost"
     local since corrupt unapplied started=0
+    if ! dcdr_enabled; then
+        retry 60 ${mysql} -N -e "START GROUP_REPLICATION;"
+        return
+    fi
     since=$(${mysql} -N -e "SELECT NOW(6);" 2>/dev/null)
     ${mysql} -N -e "START GROUP_REPLICATION;" && started=1
     corrupt=0
@@ -1129,6 +1139,7 @@ export pid
 # and group_replication_group_seeds. Without it a member that started alone keeps itself as its
 # only seed and peer after a mysqld restart.
 function refresh_peers() {
+    dcdr_enabled || return 0
     local h
     h=$(cat /scripts/peer-list 2>/dev/null)
     [[ -n "$h" ]] || return 0
@@ -1150,7 +1161,7 @@ function start_mysqld_in_background() {
     # single write, or the write becomes an errant GTID outside the group (split-brain, seen in DC-DR test T5).
     # Also keep async channels stopped on boot; the coordinator starts the right channel against the right source.
     # Not on the very first boot: --initialize and the entrypoint's init SQL need a writable server.
-    if [[ -d /var/lib/mysql/mysql ]]; then
+    if dcdr_enabled && [[ -d /var/lib/mysql/mysql ]]; then
         fence_args="--super-read-only=ON"
         if version_ge 8 1 || { [[ "$MYSQL_MAJOR" -eq 8 && "$MYSQL_MINOR" -eq 0 && "${MYSQL_PATCH%%[!0-9]*}" -ge 26 ]]; }; then
             fence_args="$fence_args --skip-replica-start=ON"
