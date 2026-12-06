@@ -1174,7 +1174,11 @@ function start_mysqld_in_background() {
     # Without MYSQL_PWD: on an empty data directory (first boot, or after wipe_corrupt_datadir) the
     # entrypoint runs its init SQL as root with no password yet, and an inherited MYSQL_PWD (exported
     # below, after the first start) fails it with "Access denied" and the entrypoint exits.
-    env -u MYSQL_PWD "$entrypoint" mysqld $args $fence_args 2> >(tee "$mysqld_start_err" >&2) &
+    if dcdr_enabled; then
+        env -u MYSQL_PWD "$entrypoint" mysqld $args $fence_args 2> >(tee "$mysqld_start_err" >&2) &
+    else
+        "$entrypoint" mysqld $args &
+    fi
     pid=$!
     log "INFO" "The process id of mysqld is '$pid'"
 }
